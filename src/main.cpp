@@ -3540,6 +3540,10 @@ bool AddRagdollToWorld(Actor *actor)
 
                         x = false;
                         BSAnimationGraphManager_SetRagdollConstraintsFromBhkConstraints(animGraphManager.ptr, &x);
+
+                        // Non-ragdoll bodies (e.g. tail, weapon) can already be in the world, e.g. for actors using furniture
+                        x = false;
+                        BSAnimationGraphManager_RemoveNonRagdollRigidBodiesFromWorld(animGraphManager.ptr, &x);
                     }
                 }
             }
@@ -3641,7 +3645,23 @@ void CleanupActiveGroupTracking(UInt32 collisionGroup)
     g_noPlayerCharControllerCollideGroups.erase(collisionGroup);
 }
 
-bool RemoveRagdollFromWorld(Actor *actor)
+void DisableOrEnableSyncOnUpdate(Actor *actor, bool disableElseEnable);
+
+void SetRagdollBodiesKeyframed(hkbRagdollDriver *driver)
+{
+    hkaRagdollInstance *ragdoll = driver->ragdoll;
+    if (!ragdoll) return;
+
+    for (hkpRigidBody *rigidBody : ragdoll->m_rigidBodies) {
+        if (NiPointer<NiAVObject> node = GetNodeFromCollidable(&rigidBody->m_collidable)) {
+            if (NiPointer<bhkRigidBody> wrapper = GetRigidBody(node)) {
+                bhkRigidBody_setMotionType(wrapper, hkpMotion::MotionType::MOTION_KEYFRAMED);
+            }
+        }
+    }
+}
+
+bool RemoveRagdollFromWorld(Actor *actor, bool restoreVanillaState)
 {
     bool isInRagdollState = Actor_IsInRagdollState(actor);
     if (!Config::options.processRagdolledActors && isInRagdollState) return false;
@@ -3653,9 +3673,6 @@ bool RemoveRagdollFromWorld(Actor *actor)
     }
 
     if (hasRagdollInterface) {
-        // TODO: We should not remove the ragdoll from the world if it had the ragdoll added already when we added it (e.g. race allowragdollcollision flag).
-        //       In that case we should also revert the motion type to keyframed since that's what it usually is in this scenario.
-
 #ifdef _DEBUG
         if (TESFullName *name = DYNAMIC_CAST(actor->baseForm, TESForm, TESFullName)) {
             _MESSAGE("%d %s: Remove ragdoll from world", *g_currentFrameCounter, name->name);
@@ -3682,12 +3699,76 @@ bool RemoveRagdollFromWorld(Actor *actor)
             }
         });
 
-        if (!isInRagdollState) {
-            bool x = false;
-            BSAnimationGraphManager_RemoveRagdollFromWorld(animGraphManager.ptr, &x);
+        if (isInRagdollState) {
+            // The game owns the ragdoll, so leave it in the world
+            CleanupActiveRagdollTracking(actor);
+            return true;
         }
 
-        CleanupActiveRagdollTracking(actor);
+        // Actors using furniture or whose race allows ragdoll collision have their ragdoll bodies in the world on the BipedNoCC layer in vanilla.
+        // For those, restore the vanilla state instead of removing the ragdoll from the world.
+        bool isBipedNoCCRagdoll = false;
+        if (restoreVanillaState) {
+            ForEachRagdollDriver(animGraphManager.ptr, [&isBipedNoCCRagdoll](hkbRagdollDriver *driver) {
+                hkaRagdollInstance *ragdoll = driver->ragdoll;
+                if (ragdoll && ragdoll->m_rigidBodies.getSize() > 0 && GetCollisionLayer(ragdoll->m_rigidBodies[0]) == BGSCollisionLayer::kCollisionLayer_BipedNoCC) {
+                    isBipedNoCCRagdoll = true;
+                }
+            });
+        }
+
+        if (isBipedNoCCRagdoll) {
+            ForEachRagdollDriver(animGraphManager.ptr, [](hkbRagdollDriver *driver) {
+                hkaRagdollInstance *ragdoll = driver->ragdoll;
+                if (!ragdoll) return;
+
+                ahkpWorld *world = (ahkpWorld *)ragdoll->getWorld();
+                bhkWorld *worldWrapper = world ? world->m_userData : nullptr;
+                if (!worldWrapper) {
+                    SetRagdollBodiesKeyframed(driver);
+                    return;
+                }
+
+                BSWriteLocker lock(&worldWrapper->worldLock);
+
+                // Vanilla does not have ragdoll constraints in the world for BipedNoCC ragdolls.
+                // Only remove the ragdoll's own constraints, so that we don't touch constraints added by other mods (e.g. HIGGS).
+                for (hkpConstraintInstance *constraint : ragdoll->getConstraintArray()) {
+                    if (constraint && constraint->getOwner()) {
+                        bool result;
+                        hkpWorld_removeConstraint(world, &result, constraint);
+                    }
+                }
+
+                SetRagdollBodiesKeyframed(driver);
+            });
+
+            DisableOrEnableSyncOnUpdate(actor, false);
+            CleanupActiveRagdollTracking(actor);
+
+            if (NiPointer<NiNode> root = actor->GetNiNode()) {
+                if (IsActorUsingFurniture(actor)) {
+                    RagdollFurnitureListener_AddFurnitureListeners(*g_ragdollFurnitureListener, root);
+                }
+
+                if (TESObjectCELL *parentCell = actor->parentCell) {
+                    if (bhkWorld *cellWorld = GetHavokWorldFromCell(parentCell)) {
+                        // Re-add the non-ragdoll bodies the same way vanilla does
+                        BSTaskPool_QueueAddHavok(BSTaskPool::GetSingleton(), root, cellWorld, 0);
+                    }
+                }
+            }
+        }
+        else {
+            bool x = false;
+            BSAnimationGraphManager_RemoveRagdollFromWorld(animGraphManager.ptr, &x);
+
+            ForEachRagdollDriver(animGraphManager.ptr, [](hkbRagdollDriver *driver) {
+                SetRagdollBodiesKeyframed(driver);
+            });
+
+            CleanupActiveRagdollTracking(actor);
+        }
     }
 
     return true;
@@ -3726,7 +3807,8 @@ void RemoveActorFromWorldIfActive(Actor *actor)
         _MESSAGE("%d %s detached", *g_currentFrameCounter, fullName->name.data);
 #endif // _DEBUG
 
-        RemoveRagdollFromWorld(actor);
+        // Actor::DetachHavok follows, which removes all collision anyway, so don't restore the vanilla state
+        RemoveRagdollFromWorld(actor, false);
         CleanupActiveGroupTracking(collisionGroup);
     }
     else if (isHittableCharController) {
@@ -4818,7 +4900,6 @@ void ProcessHavokHitJobsHook(HavokHitJobs *havokHitJobs)
 
             bool isAddedToWorld = IsAddedToWorld(actor);
             bool isActiveActor = IsActiveActor(actor);
-            bool isProcessedActor = isActiveActor || isHittableCharController;
             bool isAddableToWorld = IsAddableToWorld(actor);
 
             bool isAllowedToAddToWorld = *g_currentFrameCounter - g_lastActorAddedToWorldFrame > Config::options.minFramesBetweenActorAdds;
@@ -4830,14 +4911,14 @@ void ProcessHavokHitJobsHook(HavokHitJobs *havokHitJobs)
             // If actor is active but shouldn't be, deactivate it
             if (isActiveActor && shouldBeInactive) {
                 if (isAddedToWorld) {
-                    RemoveRagdollFromWorld(actor);
+                    RemoveRagdollFromWorld(actor, true);
                 }
                 CleanupActiveGroupTracking(collisionGroup);
                 isActiveActor = false;
             }
 
             // If actor is not active but should be, activate it
-            if ((!isAddedToWorld || !isProcessedActor) && shouldBeActive) {
+            if ((!isAddedToWorld || !isActiveActor) && shouldBeActive) {
                 AddRagdollToWorld(actor);
                 isActiveActor = true;
             }

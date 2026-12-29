@@ -76,6 +76,8 @@ RelocAddr<void *> TESActionData_vtbl(0x15BF5D8);
 
 RelocPtr<FOCollisionListener *> g_foCollisionListener(0x1F850F0);
 
+RelocPtr<void *> g_ragdollFurnitureListener(0x2FC60B0);
+
 RelocPtr<AIProcessManager *> g_aiProcessManager(0x01F831B0);
 RelocPtr<float> g_bAlwaysDriveRagdoll(0x1EBE830);
 
@@ -383,6 +385,8 @@ RelocAddr<_CopyAndPotentiallyApplyHavokScaleToTransform> CopyAndPotentiallyApply
 RelocAddr<_FOCollisionListener_TryApplyCollisionDamage> FOCollisionListener_TryApplyCollisionDamage(0x3AC280);
 RelocAddr<_BSTaskPool_QueueRemoveCollisionFromWorld> BSTaskPool_QueueRemoveCollisionFromWorld(0x5CC120);
 RelocAddr<_BSTaskPool_QueueAddHavok> BSTaskPool_QueueAddHavok(0x5CBF90);
+RelocAddr<_hkpWorld_removeConstraint> hkpWorld_removeConstraint(0xAB1BA0);
+RelocAddr<_RagdollFurnitureListener_AddFurnitureListeners> RagdollFurnitureListener_AddFurnitureListeners(0x3B4040);
 RelocAddr<_GetRandomNumberInRange> GetRandomNumberInRange(0x196550);
 RelocAddr<_CreatePackageByType> CreatePackageByType(0x444410);
 RelocAddr<_PackageLocation_CTOR> PackageLocation_CTOR(0x450C80);

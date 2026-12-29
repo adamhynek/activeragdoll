@@ -102,6 +102,8 @@ extern RelocAddr<void *> TESActionData_vtbl;
 
 extern RelocPtr<FOCollisionListener *> g_foCollisionListener;
 
+extern RelocPtr<void *> g_ragdollFurnitureListener;
+
 extern RelocPtr<AIProcessManager *> g_aiProcessManager;
 extern RelocPtr<float> g_bAlwaysDriveRagdoll;
 
@@ -937,6 +939,13 @@ extern RelocAddr<_BSTaskPool_QueueRemoveCollisionFromWorld> BSTaskPool_QueueRemo
 
 typedef void(*_BSTaskPool_QueueAddHavok)(BSTaskPool *_this, NiAVObject *root, bhkWorld *world, UInt32 collisionGroup);
 extern RelocAddr<_BSTaskPool_QueueAddHavok> BSTaskPool_QueueAddHavok;
+
+// Returns hkWorldOperation::Result via out-param (DONE or POSTPONED)
+typedef bool *(*_hkpWorld_removeConstraint)(hkpWorld *world, bool *result, hkpConstraintInstance *constraint);
+extern RelocAddr<_hkpWorld_removeConstraint> hkpWorld_removeConstraint;
+
+typedef void(*_RagdollFurnitureListener_AddFurnitureListeners)(void *listener, NiAVObject *root);
+extern RelocAddr<_RagdollFurnitureListener_AddFurnitureListeners> RagdollFurnitureListener_AddFurnitureListeners;
 
 typedef float(*_GetRandomNumberInRange)(float min, float max);
 extern RelocAddr<_GetRandomNumberInRange> GetRandomNumberInRange;
