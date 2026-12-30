@@ -22,6 +22,15 @@ struct CoreNodes
     std::vector<hkpRigidBody *> toHead{};
 };
 
+// Some skeleton nifs (e.g. skeever) have an extra, transformed node between the skeleton root and the first animated bone.
+// Havok doesn't know about that node, so without accounting for it the ragdoll ends up displaced from the actual nodes.
+struct NifSkeletonShift
+{
+    NiTransform transform; // from havok model space to the space that the nif's nodes are really in
+    NiTransform inverse;
+    NiPoint3 rootMapperOffset{}; // Undoes the root bone's skeleton mapper translation. Only non-zero if that translation already contains the shift.
+};
+
 struct ActiveRagdoll
 {
     Blender blender{};
@@ -37,6 +46,7 @@ struct ActiveRagdoll
     std::optional<hkQsTransform> rootBoneTransform{};
     std::vector<std::optional<NiQuaternion>> prevKeyframeBoneRots{};
     CoreNodes coreNodes{};
+    std::optional<NifSkeletonShift> nifSkeletonShift{};
     hkQsTransform worldFromModel{};
     hkQsTransform worldFromModelPostPhysics{};
     hkQsTransform stickyWorldFromModel{};

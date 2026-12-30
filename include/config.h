@@ -316,6 +316,7 @@ namespace Config {
         float loosenConstraintsActivateDeltaThreshold = 0.001f;
 
         bool fixupSkeletonMappings = true;
+        bool applyNifSkeletonShift = false;
 
         bool dontResetPitchRollWhenGettingUp = true;
         bool preventGetUpWhenRagdollIsGrabbed = true;

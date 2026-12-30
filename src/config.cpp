@@ -461,6 +461,7 @@ namespace Config {
         if (!RegisterFloat("loosenConstraintsActivateDeltaThreshold", options.loosenConstraintsActivateDeltaThreshold)) success = false;
 
         if (!RegisterBool("fixupSkeletonMappings", options.fixupSkeletonMappings)) success = false;
+        if (!RegisterBool("applyNifSkeletonShift", options.applyNifSkeletonShift)) success = false;
 
         if (!RegisterBool("dontResetPitchRollWhenGettingUp", options.dontResetPitchRollWhenGettingUp)) success = false;
         if (!RegisterBool("preventGetUpWhenRagdollIsGrabbed", options.preventGetUpWhenRagdollIsGrabbed)) success = false;

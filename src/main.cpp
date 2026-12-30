@@ -3451,6 +3451,119 @@ std::optional<CoreNodes> GetCoreNodes(Actor *actor, hkbRagdollDriver *driver)
     return CoreNodes{ buildPath(torsoBody), buildPath(headBody) };
 }
 
+std::optional<NifSkeletonShift> GetNifSkeletonShift(hkbRagdollDriver *driver)
+{
+    hkbCharacter *character = driver->character;
+    if (!character) return {};
+
+    hkbCharacterSetup *setup = character->setup;
+    if (!setup) return {};
+
+    hkaSkeleton *animSkeleton = setup->m_animationSkeleton;
+    hkaSkeletonMapper *animToRagdollMapper = setup->m_animationToRagdollSkeletonMapper;
+    hkaSkeletonMapper *ragdollToAnimMapper = setup->m_ragdollToAnimationSkeletonMapper;
+    if (!animSkeleton || !animToRagdollMapper || !ragdollToAnimMapper || animSkeleton->m_bones.getSize() <= 0) return {};
+
+    BShkbAnimationGraph *graph = GetAnimationGraph(character);
+    if (!graph || graph->boneNodes.count == 0) return {};
+
+    NiPointer<NiNode> root = graph->rootNode;
+    if (!root) return {};
+
+    // The graph's bone nodes are in the same order as the anim skeleton's bones. If the offset is set, then the bone has no node of its own.
+    const BShkbAnimationGraph::BoneNodeEntry &firstBone = graph->boneNodes.entries[0];
+    if (!firstBone.node || firstBone.flattenedBoneTreeOffset != -1) return {};
+
+    NiPointer<NiNode> firstBoneNode = firstBone.node;
+    if (firstBoneNode == root) return {};
+
+    // Accumulate the transforms of any nodes between the first bone and the root
+    NifSkeletonShift shift;
+    NiNode *node = firstBoneNode->m_parent;
+    while (node && node != root) {
+        shift.transform = node->m_localTransform * shift.transform;
+        node = node->m_parent;
+    }
+    if (!node) return {};
+
+    const float epsilon = 0.01f;
+
+    NiQuaternion shiftRotation = MatrixToQuaternion(shift.transform.rot);
+    NiPoint3 shiftRotationAxis = { shiftRotation.m_fX, shiftRotation.m_fY, shiftRotation.m_fZ };
+    if (VectorLength(shift.transform.pos) < epsilon && VectorLength(shiftRotationAxis) < 0.001f && fabsf(shift.transform.scale - 1.f) < 0.001f) {
+        return {};
+    }
+
+    shift.inverse = InverseTransform(shift.transform);
+
+    // Sometimes the root bone's mapping was authored to include the shift already. In that case we don't want to apply it twice to the root.
+    for (const hkaSkeletonMapperData::SimpleMapping &mapping : animToRagdollMapper->m_mapping.m_simpleMappings) {
+        if (mapping.m_boneB != 0) continue;
+
+        NiTransform referenceBone = hkQsTransformToNiTransform(animSkeleton->m_referencePose[mapping.m_boneA], false);
+        for (int parent = animSkeleton->m_parentIndices[mapping.m_boneA]; parent >= 0; parent = animSkeleton->m_parentIndices[parent]) {
+            referenceBone = hkQsTransformToNiTransform(animSkeleton->m_referencePose[parent], false) * referenceBone;
+        }
+
+        NiPoint3 displacementFromMapper = referenceBone.rot * HkVectorToNiPoint(mapping.m_aFromBTransform.m_translation);
+        NiPoint3 displacementFromShift = shift.transform * referenceBone.pos - referenceBone.pos;
+
+        if (VectorLength(displacementFromShift) > epsilon && VectorLength(displacementFromMapper - displacementFromShift) < epsilon) {
+            for (const hkaSkeletonMapperData::SimpleMapping &inverseMapping : ragdollToAnimMapper->m_mapping.m_simpleMappings) {
+                if (inverseMapping.m_boneA == 0 && inverseMapping.m_boneB == mapping.m_boneA) {
+                    shift.rootMapperOffset = HkVectorToNiPoint(inverseMapping.m_aFromBTransform.m_translation);
+                    break;
+                }
+            }
+        }
+        break;
+    }
+
+    return shift;
+}
+
+// This is not limited to active ragdolls. When an actor dies or is ragdolled, the game keeps mapping between the ragdoll and the nodes after we let go of it.
+// If the shift was only accounted for while active, the nodes would snap away from the ragdoll at that point.
+std::optional<NifSkeletonShift> GetNifSkeletonShiftFromDriver(hkbRagdollDriver *driver)
+{
+    if (!Config::options.applyNifSkeletonShift || !driver) return {};
+
+    if (std::shared_ptr<ActiveRagdoll> ragdoll = GetActiveRagdollFromDriver(driver)) {
+        return ragdoll->nifSkeletonShift;
+    }
+
+    return GetNifSkeletonShift(driver);
+}
+
+// The bones' scales are left alone in both of these. Rigidbodies have no scale, so including it would end up scaling the mesh when mapping back to the anim skeleton.
+void ApplyNifSkeletonShift(const NifSkeletonShift &shift, int numBones, hkQsTransform *ragdollPoseModelSpace)
+{
+    for (int i = 0; i < numBones; i++) {
+        hkQsTransform &bone = ragdollPoseModelSpace[i];
+        NiTransform transform = hkQsTransformToNiTransform(bone, false);
+        if (i == 0) {
+            transform.pos += transform.rot * shift.rootMapperOffset;
+        }
+        bone.m_translation = NiPointToHkVector(shift.transform * transform.pos);
+        bone.m_rotation = NiQuatToHkQuat(MatrixToQuaternion(shift.transform.rot * transform.rot));
+    }
+}
+
+void RemoveNifSkeletonShift(const NifSkeletonShift &shift, int numBones, hkQsTransform *ragdollPoseModelSpace)
+{
+    for (int i = 0; i < numBones; i++) {
+        hkQsTransform &bone = ragdollPoseModelSpace[i];
+        NiTransform transform = hkQsTransformToNiTransform(bone, false);
+        transform.pos = shift.inverse * transform.pos;
+        transform.rot = shift.inverse.rot * transform.rot;
+        if (i == 0) {
+            transform.pos -= transform.rot * shift.rootMapperOffset;
+        }
+        bone.m_translation = NiPointToHkVector(transform.pos);
+        bone.m_rotation = NiQuatToHkQuat(MatrixToQuaternion(transform.rot));
+    }
+}
+
 bool AddRagdollToWorld(Actor *actor)
 {
     if (!Config::options.processRagdolledActors && Actor_IsInRagdollState(actor)) return false;
@@ -3506,6 +3619,11 @@ bool AddRagdollToWorld(Actor *actor)
 #endif // _DEBUG
                             // Note: Don't need a lock on coreNodes because it's never modified and set here before the active ragdoll is added to g_activeRagdolls
                             activeRagdoll->coreNodes = std::move(*coreNodes);
+                        }
+
+                        if (Config::options.applyNifSkeletonShift) {
+                            // Same as coreNodes, never modified after this
+                            activeRagdoll->nifSkeletonShift = GetNifSkeletonShift(driver);
                         }
 
                         {
@@ -6292,7 +6410,17 @@ void GetUpEndHandler_Handle_RemoveCollision_Hook(BSTaskPool *taskPool, NiAVObjec
 _hkaPoseMatchingUtility_computeReferenceFrame hkbRagdollDriver_extractRagdollPoseInternal_hkaPoseMatchingUtility_computeReferenceFrame_Original = 0;
 void hkbRagdollDriver_extractRagdollPoseInternal_hkaPoseMatchingUtility_computeReferenceFrame_Hook(hkaPoseMatchingUtility *_this, const hkQsTransform *animPoseModelSpace, const hkQsTransform *ragdollPoseWorldSpace, hkQsTransform &animWorldFromModel, hkQsTransform &ragdollWorldFromModel)
 {
-    hkbRagdollDriver_extractRagdollPoseInternal_hkaPoseMatchingUtility_computeReferenceFrame_Original(_this, animPoseModelSpace, ragdollPoseWorldSpace, animWorldFromModel, ragdollWorldFromModel);
+    if (std::optional<NifSkeletonShift> shift = GetNifSkeletonShiftFromDriver(g_currentPostPhysicsDriver)) {
+        // The game maps the anim pose to the ragdoll by itself here (not through our mapPose hooks), so the shift isn't in it yet
+        int numBones = g_currentPostPhysicsDriver->ragdoll->getNumBones();
+        hkStackArray<hkQsTransform> shiftedPose(numBones);
+        memcpy(shiftedPose.m_data, animPoseModelSpace, numBones * sizeof(hkQsTransform));
+        ApplyNifSkeletonShift(*shift, numBones, shiftedPose.m_data);
+        hkbRagdollDriver_extractRagdollPoseInternal_hkaPoseMatchingUtility_computeReferenceFrame_Original(_this, shiftedPose.m_data, ragdollPoseWorldSpace, animWorldFromModel, ragdollWorldFromModel);
+    }
+    else {
+        hkbRagdollDriver_extractRagdollPoseInternal_hkaPoseMatchingUtility_computeReferenceFrame_Original(_this, animPoseModelSpace, ragdollPoseWorldSpace, animWorldFromModel, ragdollWorldFromModel);
+    }
 
     if (hkbRagdollDriver *driver = g_currentPostPhysicsDriver) {
         if (Actor *actor = GetActorFromRagdollDriver(driver)) {
@@ -6308,6 +6436,37 @@ void hkbRagdollDriver_extractRagdollPoseInternal_hkaPoseMatchingUtility_computeR
             }
         }
     }
+}
+
+// The ragdoll driver that the game is currently mapping a pose for, for hooks of functions that don't have access to it
+thread_local hkbRagdollDriver *g_currentPoseMappingDriver = nullptr;
+
+// When starting to get up, hkbGetUpModifier does its own matching of the get up anim to the ragdoll, separately from the ragdoll driver
+typedef void(*_hkbGetUpModifier_modify)(void *_this, const hkbContext &context, hkbGeneratorOutput &generatorOutput);
+_hkbGetUpModifier_modify hkbGetUpModifier_modify_Original = nullptr;
+static RelocPtr<_hkbGetUpModifier_modify> hkbGetUpModifier_modify_vtbl(0x17A30A8);
+void hkbGetUpModifier_modify_Hook(void *_this, const hkbContext &context, hkbGeneratorOutput &generatorOutput)
+{
+    if (context.character) {
+        g_currentPoseMappingDriver = context.character->ragdollDriver;
+    }
+    hkbGetUpModifier_modify_Original(_this, context, generatorOutput);
+    g_currentPoseMappingDriver = nullptr;
+}
+
+_hkaPoseMatchingUtility_computeReferenceFrame hkbGetUpModifier_modify_hkaPoseMatchingUtility_computeReferenceFrame_Original = 0;
+void hkbGetUpModifier_modify_hkaPoseMatchingUtility_computeReferenceFrame_Hook(hkaPoseMatchingUtility *_this, const hkQsTransform *animPoseModelSpace, const hkQsTransform *ragdollPoseWorldSpace, hkQsTransform &animWorldFromModel, hkQsTransform &ragdollWorldFromModel)
+{
+    if (std::optional<NifSkeletonShift> shift = GetNifSkeletonShiftFromDriver(g_currentPoseMappingDriver)) {
+        int numBones = g_currentPoseMappingDriver->ragdoll->getNumBones();
+        hkStackArray<hkQsTransform> shiftedPose(numBones);
+        memcpy(shiftedPose.m_data, animPoseModelSpace, numBones * sizeof(hkQsTransform));
+        ApplyNifSkeletonShift(*shift, numBones, shiftedPose.m_data);
+        hkbGetUpModifier_modify_hkaPoseMatchingUtility_computeReferenceFrame_Original(_this, shiftedPose.m_data, ragdollPoseWorldSpace, animWorldFromModel, ragdollWorldFromModel);
+        return;
+    }
+
+    hkbGetUpModifier_modify_hkaPoseMatchingUtility_computeReferenceFrame_Original(_this, animPoseModelSpace, ragdollPoseWorldSpace, animWorldFromModel, ragdollWorldFromModel);
 }
 
 _hkpMotion_approxTransformAt hkaRagdollInstance_getApproxWorldFromBoneTransformAt_hkpMotion_approxTransformAt_Original = 0;
@@ -6328,12 +6487,26 @@ void hkaRagdollInstance_getApproxWorldFromBoneTransformAt_hkpMotion_approxTransf
 }
 
 
+void MapRagdollPoseToAnimPose(_hkaSkeletonMapper_mapPose original, hkaSkeletonMapper *mapper, const hkQsTransform *poseAModelSpace, const hkQsTransform *originalPoseBLocalSpace, hkQsTransform *poseBModelSpaceInOut, UInt32 source)
+{
+    if (std::optional<NifSkeletonShift> shift = GetNifSkeletonShiftFromDriver(g_currentPostPhysicsDriver)) {
+        int numBones = g_currentPostPhysicsDriver->ragdoll->getNumBones();
+        hkStackArray<hkQsTransform> unshiftedPose(numBones);
+        memcpy(unshiftedPose.m_data, poseAModelSpace, numBones * sizeof(hkQsTransform));
+        RemoveNifSkeletonShift(*shift, numBones, unshiftedPose.m_data);
+        original(mapper, unshiftedPose.m_data, originalPoseBLocalSpace, poseBModelSpaceInOut, source);
+        return;
+    }
+
+    original(mapper, poseAModelSpace, originalPoseBLocalSpace, poseBModelSpaceInOut, source);
+}
+
 _hkaSkeletonMapper_mapPose MapRagdollPoseToAnimPoseModelSpace_hkaSkeletonMapper_mapPose_1_Original = 0;
 void MapRagdollPoseToAnimPoseModelSpace_hkaSkeletonMapper_mapPose_Hook_1(hkaSkeletonMapper *_this, const hkQsTransform *poseAModelSpace, const hkQsTransform *originalPoseBLocalSpace, hkQsTransform *poseBModelSpaceInOut, UInt32 source)
 {
     UInt32 sourceOverride = Config::options.dontRestrictBoneLengthsWhenMappingFromRagdollToAnim ? hkaSkeletonMapper::ConstraintSource::NO_CONSTRAINTS : source;
     const hkQsTransform *originalPoseBLocalSpaceOverride = originalPoseBLocalSpace;
-    MapRagdollPoseToAnimPoseModelSpace_hkaSkeletonMapper_mapPose_1_Original(_this, poseAModelSpace, originalPoseBLocalSpaceOverride, poseBModelSpaceInOut, sourceOverride);
+    MapRagdollPoseToAnimPose(MapRagdollPoseToAnimPoseModelSpace_hkaSkeletonMapper_mapPose_1_Original, _this, poseAModelSpace, originalPoseBLocalSpaceOverride, poseBModelSpaceInOut, sourceOverride);
 }
 
 _hkaSkeletonMapper_mapPose MapRagdollPoseToAnimPoseModelSpace_hkaSkeletonMapper_mapPose_2_Original = 0;
@@ -6341,7 +6514,7 @@ void MapRagdollPoseToAnimPoseModelSpace_hkaSkeletonMapper_mapPose_Hook_2(hkaSkel
 {
     UInt32 sourceOverride = Config::options.dontRestrictBoneLengthsWhenMappingFromRagdollToAnim ? hkaSkeletonMapper::ConstraintSource::NO_CONSTRAINTS : source;
     const hkQsTransform *originalPoseBLocalSpaceOverride = originalPoseBLocalSpace;
-    MapRagdollPoseToAnimPoseModelSpace_hkaSkeletonMapper_mapPose_2_Original(_this, poseAModelSpace, originalPoseBLocalSpaceOverride, poseBModelSpaceInOut, sourceOverride);
+    MapRagdollPoseToAnimPose(MapRagdollPoseToAnimPoseModelSpace_hkaSkeletonMapper_mapPose_2_Original, _this, poseAModelSpace, originalPoseBLocalSpaceOverride, poseBModelSpaceInOut, sourceOverride);
 }
 
 _hkaSkeletonMapper_mapPose hkbRagdollDriver_mapHighResPoseLocalToLowResPoseLocal_hkaSkeletonMapper_mapPose_Original = 0;
@@ -6349,6 +6522,47 @@ void hkbRagdollDriver_mapHighResPoseLocalToLowResPoseLocal_hkaSkeletonMapper_map
 {
     UInt32 sourceOverride = Config::options.dontRestrictBoneLengthsWhenMappingFromAnimToRagdoll ? hkaSkeletonMapper::ConstraintSource::NO_CONSTRAINTS : source;
     hkbRagdollDriver_mapHighResPoseLocalToLowResPoseLocal_hkaSkeletonMapper_mapPose_Original(_this, poseAModelSpace, originalPoseBLocalSpace, poseBModelSpaceInOut, sourceOverride);
+
+    // When we call the mapping function ourselves, only g_currentlyDrivingRagdoll is set
+    std::optional<NifSkeletonShift> shift{};
+    if (g_currentPoseMappingDriver) {
+        shift = GetNifSkeletonShiftFromDriver(g_currentPoseMappingDriver);
+    }
+    else if (g_currentlyDrivingRagdoll) {
+        shift = g_currentlyDrivingRagdoll->nifSkeletonShift;
+    }
+
+    if (shift) {
+        ApplyNifSkeletonShift(*shift, _this->m_mapping.m_skeletonB->m_bones.getSize(), poseBModelSpaceInOut);
+    }
+}
+
+_hkbRagdollDriver_mapHighResPoseLocalToLowResPoseLocal hkbRagdollDriver_driveToPose_mapHighResPoseLocalToLowResPoseLocal_Original = 0;
+void hkbRagdollDriver_driveToPose_mapHighResPoseLocalToLowResPoseLocal_Hook(hkbRagdollDriver *driver, const hkQsTransform *highResPoseLocal, hkQsTransform *lowResPoseLocal)
+{
+    g_currentPoseMappingDriver = driver;
+    hkbRagdollDriver_driveToPose_mapHighResPoseLocalToLowResPoseLocal_Original(driver, highResPoseLocal, lowResPoseLocal);
+    g_currentPoseMappingDriver = nullptr;
+}
+
+// This is what initially places the rigidbodies when the ragdoll gets enabled
+typedef void(*_hkbRagdollDriver_initRagdollPoseAndVelocity)(hkbRagdollDriver *_this, const hkbContext &context, hkbGeneratorOutput &generatorOutput, hkReal deltaTime);
+_hkbRagdollDriver_initRagdollPoseAndVelocity hkbRagdollDriver_addRagdollToWorld_initRagdollPoseAndVelocity_Original = 0;
+void hkbRagdollDriver_addRagdollToWorld_initRagdollPoseAndVelocity_Hook(hkbRagdollDriver *driver, const hkbContext &context, hkbGeneratorOutput &generatorOutput, hkReal deltaTime)
+{
+    g_currentPoseMappingDriver = driver;
+    hkbRagdollDriver_addRagdollToWorld_initRagdollPoseAndVelocity_Original(driver, context, generatorOutput, deltaTime);
+    g_currentPoseMappingDriver = nullptr;
+}
+
+_hkaSkeletonMapper_mapPose hkbRagdollDriver_initRagdollPoseAndVelocity_hkaSkeletonMapper_mapPose_Original = 0;
+void hkbRagdollDriver_initRagdollPoseAndVelocity_hkaSkeletonMapper_mapPose_Hook(hkaSkeletonMapper *_this, const hkQsTransform *poseAModelSpace, const hkQsTransform *originalPoseBLocalSpace, hkQsTransform *poseBModelSpaceInOut, UInt32 source)
+{
+    hkbRagdollDriver_initRagdollPoseAndVelocity_hkaSkeletonMapper_mapPose_Original(_this, poseAModelSpace, originalPoseBLocalSpace, poseBModelSpaceInOut, source);
+
+    if (std::optional<NifSkeletonShift> shift = GetNifSkeletonShiftFromDriver(g_currentPoseMappingDriver)) {
+        ApplyNifSkeletonShift(*shift, _this->m_mapping.m_skeletonB->m_bones.getSize(), poseBModelSpaceInOut);
+    }
 }
 
 _hkaRagdollRigidBodyController_driveToPose hkbRagdollDriver_driveToPose_hkaRagdollRigidBodyController_driveToPose_Original = 0;
@@ -7688,6 +7902,8 @@ auto GetUpEndHandler_Handle_RemoveCollision_HookLoc = RelocAddr<uintptr_t>(0x74D
 
 auto hkbRagdollDriver_extractRagdollPoseInternal_hkaPoseMatchingUtility_computeReferenceFrame_HookLoc = RelocAddr<uintptr_t>(0xA2921E);
 
+auto hkbGetUpModifier_modify_hkaPoseMatchingUtility_computeReferenceFrame_HookLoc = RelocAddr<uintptr_t>(0xA6ED72);
+
 auto hkaRagdollInstance_getApproxWorldFromBoneTransformAt_hkpMotion_approxTransformAt_HookLoc = RelocAddr<uintptr_t>(0xB51008);
 
 auto MapRagdollPoseToAnimPoseModelSpace_hkaSkeletonMapper_mapPose_HookLoc_1 = RelocAddr<uintptr_t>(0xA374B6);
@@ -7695,6 +7911,12 @@ auto MapRagdollPoseToAnimPoseModelSpace_hkaSkeletonMapper_mapPose_HookLoc_1 = Re
 auto MapRagdollPoseToAnimPoseModelSpace_hkaSkeletonMapper_mapPose_HookLoc_2 = RelocAddr<uintptr_t>(0xA37533);
 
 auto hkbRagdollDriver_mapHighResPoseLocalToLowResPoseLocal_hkaSkeletonMapper_mapPose_HookLoc = RelocAddr<uintptr_t>(0xA28005);
+
+auto hkbRagdollDriver_driveToPose_mapHighResPoseLocalToLowResPoseLocal_HookLoc = RelocAddr<uintptr_t>(0xA26889);
+
+auto hkbRagdollDriver_addRagdollToWorld_initRagdollPoseAndVelocity_HookLoc = RelocAddr<uintptr_t>(0xA28EED);
+auto hkbRagdollDriver_initRagdollPoseAndVelocity_hkaSkeletonMapper_mapPose_HookLoc_1 = RelocAddr<uintptr_t>(0xA284DE); // current pose
+auto hkbRagdollDriver_initRagdollPoseAndVelocity_hkaSkeletonMapper_mapPose_HookLoc_2 = RelocAddr<uintptr_t>(0xA286BB); // last frame's pose, for the velocity
 
 
 std::uintptr_t Write5Call(std::uintptr_t a_src, std::uintptr_t a_dst)
@@ -7785,6 +8007,14 @@ void PerformHooks(void)
     }
 
     {
+        std::uintptr_t originalFunc = Write5Call(hkbGetUpModifier_modify_hkaPoseMatchingUtility_computeReferenceFrame_HookLoc.GetUIntPtr(), uintptr_t(hkbGetUpModifier_modify_hkaPoseMatchingUtility_computeReferenceFrame_Hook));
+        hkbGetUpModifier_modify_hkaPoseMatchingUtility_computeReferenceFrame_Original = (_hkaPoseMatchingUtility_computeReferenceFrame)originalFunc;
+
+        hkbGetUpModifier_modify_Original = *hkbGetUpModifier_modify_vtbl;
+        SafeWrite64(hkbGetUpModifier_modify_vtbl.GetUIntPtr(), uintptr_t(hkbGetUpModifier_modify_Hook));
+    }
+
+    {
         std::uintptr_t originalFunc = Write5Call(hkaRagdollInstance_getApproxWorldFromBoneTransformAt_hkpMotion_approxTransformAt_HookLoc.GetUIntPtr(), uintptr_t(hkaRagdollInstance_getApproxWorldFromBoneTransformAt_hkpMotion_approxTransformAt_Hook));
         hkaRagdollInstance_getApproxWorldFromBoneTransformAt_hkpMotion_approxTransformAt_Original = (_hkpMotion_approxTransformAt)originalFunc;
     }
@@ -7800,6 +8030,21 @@ void PerformHooks(void)
     {
         std::uintptr_t originalFunc = Write5Call(hkbRagdollDriver_mapHighResPoseLocalToLowResPoseLocal_hkaSkeletonMapper_mapPose_HookLoc.GetUIntPtr(), uintptr_t(hkbRagdollDriver_mapHighResPoseLocalToLowResPoseLocal_hkaSkeletonMapper_mapPose_Hook));
         hkbRagdollDriver_mapHighResPoseLocalToLowResPoseLocal_hkaSkeletonMapper_mapPose_Original = (_hkaSkeletonMapper_mapPose)originalFunc;
+    }
+
+    {
+        std::uintptr_t originalFunc = Write5Call(hkbRagdollDriver_driveToPose_mapHighResPoseLocalToLowResPoseLocal_HookLoc.GetUIntPtr(), uintptr_t(hkbRagdollDriver_driveToPose_mapHighResPoseLocalToLowResPoseLocal_Hook));
+        hkbRagdollDriver_driveToPose_mapHighResPoseLocalToLowResPoseLocal_Original = (_hkbRagdollDriver_mapHighResPoseLocalToLowResPoseLocal)originalFunc;
+    }
+
+    {
+        std::uintptr_t originalFunc = Write5Call(hkbRagdollDriver_addRagdollToWorld_initRagdollPoseAndVelocity_HookLoc.GetUIntPtr(), uintptr_t(hkbRagdollDriver_addRagdollToWorld_initRagdollPoseAndVelocity_Hook));
+        hkbRagdollDriver_addRagdollToWorld_initRagdollPoseAndVelocity_Original = (_hkbRagdollDriver_initRagdollPoseAndVelocity)originalFunc;
+
+        // Both of these call the same function
+        originalFunc = Write5Call(hkbRagdollDriver_initRagdollPoseAndVelocity_hkaSkeletonMapper_mapPose_HookLoc_1.GetUIntPtr(), uintptr_t(hkbRagdollDriver_initRagdollPoseAndVelocity_hkaSkeletonMapper_mapPose_Hook));
+        hkbRagdollDriver_initRagdollPoseAndVelocity_hkaSkeletonMapper_mapPose_Original = (_hkaSkeletonMapper_mapPose)originalFunc;
+        Write5Call(hkbRagdollDriver_initRagdollPoseAndVelocity_hkaSkeletonMapper_mapPose_HookLoc_2.GetUIntPtr(), uintptr_t(hkbRagdollDriver_initRagdollPoseAndVelocity_hkaSkeletonMapper_mapPose_Hook));
     }
 
     {
