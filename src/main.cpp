@@ -3557,7 +3557,7 @@ bool AddRagdollToWorld(Actor *actor)
 }
 
 
-void RestoreAndClearPendingConstraintSnapshot(ActiveRagdoll &ragdoll, hkbRagdollDriver *driver)
+void RestoreAndClearPendingConstraintSnapshot(ActiveRagdoll &ragdoll, hkbRagdollDriver *driver, bool restorePivots = true)
 {
     // A saved ease constraints action can outlive a ragdoll or an individual constraint.
     // Only restore it when every pointer it will access still belongs to the current ragdoll.
@@ -3581,7 +3581,7 @@ void RestoreAndClearPendingConstraintSnapshot(ActiveRagdoll &ragdoll, hkbRagdoll
 
     if (canRestoreConstraints) {
         hkpEaseConstraintsAction_restoreConstraints(ragdoll.easeConstraintsAction, 0.f);
-        if (Config::options.loosenRagdollConstraintPivots) {
+        if (restorePivots && Config::options.loosenRagdollConstraintPivots) {
             for (hkpConstraintInstance *constraint : driver->ragdoll->getConstraintArray()) {
                 if (constraint->getData()->getType() == hkpConstraintData::CONSTRAINT_TYPE_RAGDOLL) {
                     hkpRagdollConstraintData *data = (hkpRagdollConstraintData *)constraint->getData();
@@ -3679,7 +3679,12 @@ bool RemoveRagdollFromWorld(Actor *actor, bool restoreVanillaState)
         }
 #endif // _DEBUG
 
-        ForEachRagdollDriver(animGraphManager.ptr, [](hkbRagdollDriver *driver) {
+        // If the actor is ragdolled, its ragdoll stays simulated in the world, so restoring the pivots all at once would make it visibly snap.
+        // It is fine to leave the pivots loosened, as they are recomputed from the master body's pivot (which does not change) when we next loosen them.
+        // The angular limits still need to be restored, as otherwise the loosened limits would be treated as the originals the next time the actor is added.
+        bool restorePivots = !isInRagdollState;
+
+        ForEachRagdollDriver(animGraphManager.ptr, [restorePivots](hkbRagdollDriver *driver) {
             if (std::shared_ptr<ActiveRagdoll> ragdoll = GetActiveRagdollFromDriver(driver)) {
                 bhkWorld *worldWrapper = nullptr;
                 if (hkaRagdollInstance *driverRagdoll = driver->ragdoll) {
@@ -3691,10 +3696,10 @@ bool RemoveRagdollFromWorld(Actor *actor, bool restoreVanillaState)
                 if (worldWrapper) {
                     // driveToPose() is called under a bhkWorld write lock, so in order to not interleave with it try to lock the world
                     BSWriteLocker lock(&worldWrapper->worldLock);
-                    RestoreAndClearPendingConstraintSnapshot(*ragdoll, driver);
+                    RestoreAndClearPendingConstraintSnapshot(*ragdoll, driver, restorePivots);
                 }
                 else {
-                    RestoreAndClearPendingConstraintSnapshot(*ragdoll, driver);
+                    RestoreAndClearPendingConstraintSnapshot(*ragdoll, driver, restorePivots);
                 }
             }
         });
