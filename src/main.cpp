@@ -3659,9 +3659,12 @@ bool AddRagdollToWorld(Actor *actor)
                         x = false;
                         BSAnimationGraphManager_SetRagdollConstraintsFromBhkConstraints(animGraphManager.ptr, &x);
 
-                        // Non-ragdoll bodies (e.g. tail, weapon) can already be in the world, e.g. for actors using furniture
-                        x = false;
-                        BSAnimationGraphManager_RemoveNonRagdollRigidBodiesFromWorld(animGraphManager.ptr, &x);
+                        // Non-ragdoll bodies (e.g. tail, weapon) can already be in the world, e.g. for actors using furniture.
+                        // Leave them for dead actors like vanilla does, as that includes the weapon they dropped.
+                        if (!actor->IsDead(1)) {
+                            x = false;
+                            BSAnimationGraphManager_RemoveNonRagdollRigidBodiesFromWorld(animGraphManager.ptr, &x);
+                        }
                     }
                 }
             }
