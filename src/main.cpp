@@ -6325,7 +6325,10 @@ void Actor_SetPosition_Hook(Actor *actor, const NiPoint3 &pos, bool setCharContr
     _MESSAGE("%d SetPosition %s", *g_currentFrameCounter, name->name);
 #endif // _DEBUG
 
-    if (Config::options.disableActorOnSetPositionTime > 0.0 && Config::options.disableActorOnSetPositionTimeJitter > 0.0) {
+    // SetPosition usually means the game is relocating the actor (teleport, reset, etc.), so let go of it for a while.
+    // The exception is when an actor using furniture gets ragdolled: the game first calls SetPosition to where the furniture exit animation would have put them,
+    // but the ragdoll immediately overrides that position, so there is no need to let go. The knock state is BeginRagdoll only while the ragdoll is being started.
+    if (GetActorKnockState(actor) != KnockState::BeginRagdoll && Config::options.disableActorOnSetPositionTime > 0.0 && Config::options.disableActorOnSetPositionTimeJitter > 0.0) {
         double ignoreDuration = Config::options.disableActorOnSetPositionTime + GetRandomNumberInRange(0.f, Config::options.disableActorOnSetPositionTimeJitter);
         AddTemporaryIgnoredActor(actor, ignoreDuration);
     }
